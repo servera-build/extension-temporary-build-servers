@@ -1,0 +1,112 @@
+{
+  "about": "How Servera says things, the same in the dashboard, the Mac app, the iPhone app, the command line and the server's own sentences. internal/words/words.json is the original; scripts/sync-words.sh copies it to web/src/lib and the apps' repository, and a test in each fails when its copy, or what its formatters write, differs. See docs/design/experience.md.",
+  "service": {
+    "none": { "label": "Not deployed", "tone": "neutral" },
+    "online": { "label": "Online", "tone": "success" },
+    "scheduled": { "label": "Scheduled", "tone": "success" },
+    "idle": { "label": "Idle", "tone": "neutral" },
+    "asleep": { "label": "Asleep", "tone": "neutral" },
+    "down": { "label": "Down", "tone": "danger" },
+    "stopped": { "label": "Stopped", "tone": "neutral" },
+    "unknown": { "label": "Cannot reach", "tone": "neutral" }
+  },
+  "lastFailed": { "label": "last deployment failed", "tone": "danger" },
+  "lastHeld": { "label": "last deployment was held back", "tone": "warning" },
+  "deployment": {
+    "waiting": { "label": "Waiting for Checks", "tone": "warning", "busy": true },
+    "moving": { "label": "Moving", "tone": "warning", "busy": true },
+    "queued": { "label": "Queued", "tone": "warning", "busy": true },
+    "building": { "label": "Building", "tone": "warning", "busy": true },
+    "deploying": { "label": "Deploying", "tone": "warning", "busy": true },
+    "active": { "label": "Live", "tone": "success" },
+    "failed": { "label": "Failed", "tone": "danger" },
+    "crashed": { "label": "Crashed", "tone": "danger" },
+    "removed": { "label": "Removed", "tone": "neutral" },
+    "cancelled": { "label": "Cancelled", "tone": "neutral" },
+    "skipped": { "label": "Skipped", "tone": "neutral" }
+  },
+  "needs": {
+    "fine": { "label": "All fine", "tone": "success" },
+    "one": { "label": "1 needs you", "tone": "danger" },
+    "many": { "label": "{n} need you", "tone": "danger" },
+    "unknown": { "label": "Cannot check", "tone": "neutral" }
+  },
+  "rank": {
+    "broken": { "label": "Broken now", "tone": "danger" },
+    "waiting": { "label": "Waiting for you", "tone": "warning" },
+    "idea": { "label": "Worth doing", "tone": "neutral" }
+  },
+  "never": {
+    "about": "Words no screen shows, each with the one it means.",
+    "Operational": "All fine",
+    "All systems operational": "All fine",
+    "Waiting for CI": "Waiting for Checks",
+    "Command Palette": "Search",
+    "Unpair": "Sign Out",
+    "Filter log lines": "Search logs",
+    "Cutover": "Switch"
+  },
+  "format": {
+    "ago": [
+      { "seconds": 0, "text": "just now" },
+      { "seconds": 59, "text": "just now" },
+      { "seconds": 60, "text": "1 min ago" },
+      { "seconds": 3599, "text": "59 min ago" },
+      { "seconds": 3600, "text": "1 hr ago" },
+      { "seconds": 13500, "text": "3 hr ago" },
+      { "seconds": 86399, "text": "23 hr ago" },
+      { "seconds": 86400, "text": "yesterday" },
+      { "seconds": 172799, "text": "yesterday" },
+      { "seconds": 172800, "text": "2 days ago" },
+      { "seconds": 2591999, "text": "29 days ago" }
+    ],
+    "duration": [
+      { "ms": 0, "text": "0 s" },
+      { "ms": 400, "text": "0.4 s" },
+      { "ms": 1300, "text": "1.3 s" },
+      { "ms": 12600, "text": "12 s" },
+      { "ms": 125000, "text": "2 min 5 s" },
+      { "ms": 120000, "text": "2 min" },
+      { "ms": 3780000, "text": "1 hr 3 min" },
+      { "ms": 7200000, "text": "2 hr" },
+      { "ms": 86400000, "text": "1 day" },
+      { "ms": 7344000000, "text": "85 days" }
+    ],
+    "bytes": [
+      { "bytes": 0, "text": "0 B" },
+      { "bytes": 512, "text": "512 B" },
+      { "bytes": 1024, "text": "1 KB" },
+      { "bytes": 3670016, "text": "3.5 MB" },
+      { "bytes": 68157440, "text": "65 MB" },
+      { "bytes": 10485750, "text": "10 MB" },
+      { "bytes": 17179869184, "text": "16 GB" },
+      { "bytes": 1073741823, "text": "1 GB" },
+      { "bytes": 2199023255552, "text": "2 TB" }
+    ],
+    "percent": [
+      { "value": 0, "text": "0%" },
+      { "value": 0.04, "text": "<0.1%" },
+      { "value": 0.6, "text": "0.6%" },
+      { "value": 3.42, "text": "3.4%" },
+      { "value": 9.97, "text": "10%" },
+      { "value": 3, "text": "3%" },
+      { "value": 12.4, "text": "12%" },
+      { "value": 100, "text": "100%" }
+    ],
+    "latency": [
+      { "ms": 0.4, "text": "<1 ms" },
+      { "ms": 240, "text": "240 ms" },
+      { "ms": 999.6, "text": "1 s" },
+      { "ms": 1340, "text": "1.3 s" },
+      { "ms": 12400, "text": "12 s" }
+    ],
+    "count": [
+      { "value": 0, "text": "0", "short": "0" },
+      { "value": 999, "text": "999", "short": "999" },
+      { "value": 1234, "text": "1,234", "short": "1.2k" },
+      { "value": 6300, "text": "6,300", "short": "6.3k" },
+      { "value": 99960, "text": "99,960", "short": "100k" },
+      { "value": 1234567, "text": "1,234,567", "short": "1.2M" }
+    ]
+  }
+}
