@@ -5,6 +5,8 @@ package cloud
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -14,7 +16,8 @@ type Provider interface {
 	// Offers are what can be ordered now. What it returns with an error is true, but not all there is.
 	Offers(ctx context.Context) ([]Offer, error)
 	// Servers are those that were ordered for owner, and never any other: what Servera does not know is deleted.
-	// What it returns with an error is true, but not all there is.
+	// What it returns with an error is true, but not all there is. The error is a LeftOut when all but some
+	// locations that refuse are in it.
 	Servers(ctx context.Context, owner string) ([]Server, error)
 	Order(ctx context.Context, o Offer, n New) error
 	// Delete deletes a server; one that is gone is deleted.
@@ -64,6 +67,15 @@ const (
 )
 
 func (e *Error) Error() string { return e.Says }
+
+// LeftOut are the locations that refuse, each with why. An account has some that it never used, so this matters
+// only for a server that may be in one of them.
+type LeftOut map[string]error
+
+func (l LeftOut) Error() string {
+	at := slices.Min(slices.Collect(maps.Keys(l)))
+	return at + ": " + l[at].Error()
+}
 
 // Is says whether err is a no of this kind.
 func Is(err error, k Kind) bool {

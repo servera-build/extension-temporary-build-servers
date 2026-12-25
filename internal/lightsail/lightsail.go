@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -26,7 +27,7 @@ type Client struct {
 	HTTP          *http.Client
 	URL           func(region string) string
 	regions       []region // as they were when they were last read
-	leftOut       string   // the regions that refused the last time, and why
+	leftOut       string   // the regions that refused the last time, and why, as it is in the log
 }
 
 func New(keyID, secret string) *Client {
@@ -144,18 +145,17 @@ func (c *Client) readRegions(ctx context.Context) error {
 }
 
 // everywhere asks all regions at once. What it returns is there even when some region did not answer. One that
-// refuses while another answers is one this account does not use, or may not.
-func everywhere[T any](ctx context.Context, c *Client, action, list string) (map[string][]T, error) {
+// refuses while another answers is most likely one this account does not use, or may not: it is in out.
+func everywhere[T any](ctx context.Context, c *Client, action, list string) (got map[string][]T, out cloud.LeftOut, err error) {
 	if c.regions == nil {
 		if err := c.readRegions(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	var mu sync.Mutex
 	var wait sync.WaitGroup
-	got := map[string][]T{}
-	var refused, unknown []error
-	var out []string
+	got, out = map[string][]T{}, cloud.LeftOut{}
+	var unknown []error
 	for _, r := range c.regions {
 		wait.Go(func() {
 			some, err := all[T](ctx, c, r.Name, action, list)
@@ -165,23 +165,21 @@ func everywhere[T any](ctx context.Context, c *Client, action, list string) (map
 			case err == nil:
 				got[r.Name] = some
 			case cloud.Is(err, cloud.Refused):
-				refused = append(refused, err)
-				out = append(out, r.Name+": "+err.Error())
+				out[r.Name] = err
 			default:
 				unknown = append(unknown, err)
 			}
 		})
 	}
 	wait.Wait()
-	slices.Sort(out)
-	if now := strings.Join(out, "\n"); now != c.leftOut {
-		slog.Info("regions that are left out", "why", out)
+	if now := fmt.Sprint(map[string]error(out)); now != c.leftOut {
+		slog.Info("regions that are left out", "why", now)
 		c.leftOut = now
 	}
 	if len(got) == 0 {
-		unknown = append(unknown, refused...)
+		unknown = slices.AppendSeq(unknown, maps.Values(out))
 	}
-	return got, errors.Join(unknown...)
+	return got, out, errors.Join(unknown...)
 }
 
 // ---- what can be ordered -------------------------------------------------------------------------
@@ -201,9 +199,9 @@ func (c *Client) Offers(ctx context.Context) ([]cloud.Offer, error) {
 		IsActive               bool
 		SupportedPlatforms     []string
 	}
-	bundles, err := everywhere[bundle](ctx, c, "GetBundles", "bundles")
+	bundles, _, err := everywhere[bundle](ctx, c, "GetBundles", "bundles")
 	// Only the region itself tells its zones: of the others there are none in the list.
-	own, zoneErr := everywhere[region](ctx, c, "GetRegions", "regions")
+	own, _, zoneErr := everywhere[region](ctx, c, "GetRegions", "regions")
 	var out []cloud.Offer
 	for _, r := range c.regions {
 		zone := ""
@@ -251,7 +249,7 @@ func (c *Client) Servers(ctx context.Context, owner string) ([]cloud.Server, err
 		CreatedAt      float64 // seconds
 		Tags           []tag
 	}
-	there, err := everywhere[instance](ctx, c, "GetInstances", "instances")
+	there, refused, err := everywhere[instance](ctx, c, "GetInstances", "instances")
 	var out []cloud.Server
 	for at, instances := range there {
 		for _, i := range instances {
@@ -263,6 +261,9 @@ func (c *Client) Servers(ctx context.Context, owner string) ([]cloud.Server, err
 				out = append(out, cloud.Server{ID: at + "/" + i.Name, Key: of[tagKey], Created: time.UnixMilli(int64(i.CreatedAt * 1000)), Type: i.BundleID, Location: at})
 			}
 		}
+	}
+	if err == nil && len(refused) > 0 {
+		err = refused
 	}
 	return out, err
 }

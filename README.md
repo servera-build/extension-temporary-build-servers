@@ -69,11 +69,13 @@ So it can delete the servers it ordered, and no other one of your account.
 - **Its processor must be that of the server your app runs on**: amd64 or arm64. The types say which one they have.
 - **It keeps a server until 3 minutes before its next hour.** An hour that has begun is paid for, so the
   next build finds it ready, with its cache. One that builds then stays for another hour.
+- **A server that loses its connection** for 3 minutes goes, and the build that waits gets another one.
 - **It says why when it cannot order**, and the deployment fails with that: the key is not accepted, the project is at
   its limit, no server is chosen, or the chosen one is sold out.
 - **Nothing is left behind.** Every half minute it compares Servera's list with the provider's, and deletes what Servera does
   not know. It looks only at servers with its own two labels (tags at AWS), of this installation. When you remove it, it
-  deletes them all, and its SSH key at Hetzner. While a provider does not answer, none of its servers is forgotten.
+  deletes them all, and its SSH key at Hetzner. While a provider does not answer, none of its servers is forgotten. The same
+  goes for one in a region of Lightsail that refuses.
 
 ## What to know
 
@@ -90,7 +92,7 @@ So it can delete the servers it ordered, and no other one of your account.
   ones in the old one any more, and says so.
 - At Hetzner a server is ordered with an SSH key that nobody has, so that there is no password to guess. At Lightsail it has the
   key pair of your account. It closes the metadata address
-  before anything else, since a build could read from there how the server joined.
+  before anything else, and again at each start, since a build could read from there how the server joined.
 
 ## Add a provider
 

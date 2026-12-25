@@ -37,6 +37,7 @@ type world struct {
 	mu      sync.Mutex
 	now     time.Time
 	most    int       // build servers at a time
+	limit   bool      // no new one in this hour
 	servers []*server // those Servera knows
 	builds  []build   // that wait
 	refused map[string]string
@@ -101,6 +102,10 @@ func (w *world) servera(rw http.ResponseWriter, r *http.Request) {
 	case route == "PUT /build-servers":
 		if len(w.servers) >= w.most {
 			no(rw, 409, "full")
+			return
+		}
+		if w.limit {
+			no(rw, 409, "limit")
 			return
 		}
 		var in struct{ Arch string }
@@ -272,7 +277,7 @@ func TestOneHour(t *testing.T) {
 	if m["type"] != "cx33" || m["name"] != w.servers[0].Name || len(m["ssh_keys"].([]any)) != 1 {
 		t.Errorf("the cheapest with 4 processors and 8 GB that is free: %v", m)
 	}
-	if s := m["user_data"].(string); !strings.Contains(s, "blackhole 169.254.169.254/32\njoin "+w.servers[0].Key+" --yes\n") {
+	if s := m["user_data"].(string); !strings.Contains(s, "close-metadata.service\njoin "+w.servers[0].Key+" --yes\n") {
 		t.Errorf("the metadata address closes before anything else: %s", s)
 	}
 	w.round(time.Minute, 1) // it is starting: nothing is ordered twice
@@ -601,5 +606,142 @@ func TestTwoProviders(t *testing.T) {
 	w.app.round(t.Context())
 	if second.deleted != 1 || len(w.servers) != 1 {
 		t.Errorf("deleted %d, %d left", second.deleted, len(w.servers))
+	}
+}
+
+// A server that lost its connection keeps no build waiting, but it may come back within a few minutes.
+func TestAway(t *testing.T) {
+	w := newWorld(t)
+	w.most = 1
+	w.waits("amd64-1")
+	w.round(0, 1)
+	w.join()
+	old := w.servers[0].Key
+	w.servers[0].State = "away"
+	w.waits("amd64-2")
+	w.round(0, 1)
+	w.round(2*time.Minute, 1)
+	w.servers[0].State = "ready"
+	w.round(2*time.Minute, 1)
+	w.servers[0].State = "away"
+	w.round(0, 1)
+	w.round(2*time.Minute, 1)
+	if w.servers[0].Key != old || len(w.refused) > 0 {
+		t.Fatalf("it had no time to come back: %v", w.refused)
+	}
+	w.round(time.Minute, 1)
+	if w.servers[0].Key == old || w.app.problem != "" || len(w.refused) > 0 {
+		t.Errorf("the build gets another one: %q, %v", w.app.problem, w.refused)
+	}
+
+	w.join()
+	w.servers[0].State, w.servers[0].Building = "away", 1
+	w.waits("amd64-3")
+	w.round(0, 1)
+	w.round(patience, 1)
+	if said := w.refused[uid("amd64-3")]; !strings.HasSuffix(said, "lost its connection to Servera") || !strings.HasSuffix(w.app.problem, said) {
+		t.Errorf("%q, %q", said, w.app.problem)
+	}
+}
+
+// A server that cannot be deleted takes the only place: the build that waits is told, but not at the first try.
+func TestStuck(t *testing.T) {
+	w := newWorld(t)
+	w.most = 1
+	w.waits("amd64-1")
+	w.round(0, 1)
+	w.join()
+	w.no["delete"] = "server_error"
+	w.round(58*time.Minute, 1)
+	w.waits("amd64-2")
+	w.round(time.Minute, 1)
+	if len(w.refused) > 0 {
+		t.Errorf("the next try may work: %v", w.refused)
+	}
+	w.round(patience, 1)
+	if said := w.refused[uid("amd64-2")]; said == "" || said != w.app.problem || strings.Contains(said, "as many") {
+		t.Errorf("%q, %q", said, w.app.problem)
+	}
+}
+
+// An order that a provider refuses uses up one of the new servers an hour: its reason is the one that helps.
+func TestLimit(t *testing.T) {
+	w := newWorld(t)
+	w.no["cx33"] = "resource_limit_exceeded"
+	w.waits("amd64-1")
+	w.round(0, 0)
+	w.limit = true
+	w.waits("amd64-2")
+	w.round(0, 0)
+	if said := w.refused[uid("amd64-2")]; said != "the Hetzner project has reached its limit of servers" {
+		t.Error(said)
+	}
+	w.press(servera.Press{Action: "choose", Input: obj{"location": "hetzner:", "type": "hetzner:cx43"}})
+	w.waits("amd64-3")
+	w.round(0, 0)
+	if said := w.refused[uid("amd64-3")]; !strings.Contains(said, "as many build servers as it may in an hour") {
+		t.Error(said)
+	}
+}
+
+// refuses is a provider with a location that refuses, as one that an account never used, or may not any more.
+type refuses struct {
+	other
+	at string
+}
+
+func (r *refuses) Servers(ctx context.Context, owner string) ([]cloud.Server, error) {
+	some, _ := r.other.Servers(ctx, owner)
+	if r.at == "" {
+		return some, nil
+	}
+	return slices.DeleteFunc(some, func(s cloud.Server) bool { return s.Location == r.at }), cloud.LeftOut{r.at: errors.New("no")}
+}
+
+// A server where its provider refuses is not forgotten: it would go on costing money.
+func TestLocationRefuses(t *testing.T) {
+	for _, state := range []string{"starting", "away", "retired", "ready"} {
+		w := newWorld(t)
+		r := &refuses{at: "elsewhere"}
+		w.more = []cloud.Provider{r}
+		w.again()
+		w.app.choice = &choice{"other", "big", ""}
+		w.waits("amd64-1")
+		round := func(after time.Duration) {
+			w.now = w.now.Add(after)
+			w.app.round(t.Context())
+		}
+		round(0)
+		w.builds = nil
+		round(0)
+		if w.app.problem != "" {
+			t.Errorf("a location without a server is no problem: %q", w.app.problem)
+		}
+		w.servers[0].State = state
+		r.at = "here"
+		round(2 * time.Minute)
+		round(patience)
+		if len(w.servers) != 1 || !strings.HasSuffix(w.app.problem, "is in here: no") {
+			t.Errorf("%s: %d left, %q", state, len(w.servers), w.app.problem)
+		}
+		if err := w.app.leave(t.Context()); err == nil || len(w.servers) != 1 {
+			t.Errorf("%s: it leaves", state)
+		}
+		w.app.leaving = false
+
+		// Somebody deleted it at the provider. Another location that refuses has nothing to do with it, unless
+		// a restart made the extension forget where it was.
+		r.there, r.at = nil, "elsewhere"
+		was := w.app.known
+		w.app.known = nil
+		round(0)
+		if len(w.servers) != 1 || !strings.Contains(w.app.problem, "may be where Other refuses, in elsewhere: no") {
+			t.Errorf("%s, after a restart: %d left, %q", state, len(w.servers), w.app.problem)
+		}
+		w.app.known = was
+		round(0)
+		if gone := len(w.servers) == 0; gone != (state != "ready") {
+			t.Errorf("%s: %d left, %q", state, len(w.servers), w.app.problem)
+		}
 	}
 }

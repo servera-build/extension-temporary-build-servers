@@ -158,7 +158,7 @@ func (a *App) choose(ctx context.Context, in map[string]any) servera.Result {
 		slog.Error("cannot keep which server was chosen", "error", err)
 		return servera.Failed("It could not be saved")
 	}
-	a.choice = c
+	a.choice, a.said = c, nil
 	return servera.Result{Result: "done", Say: "The next server is " + c.String(), Pages: map[string]*page.Page{"home": a.home()}}
 }
 

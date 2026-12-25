@@ -29,6 +29,9 @@ const (
 	beforeTheHour = 3 * time.Minute
 	// Servera gives up on a server that has not joined after ten minutes.
 	joinsWithin = 11 * time.Minute
+	// A server that takes no builds may do so again: after a restart of Servera all are away for a moment. This is
+	// less than the five minutes in which Servera wants a server for a build.
+	patience = 3 * time.Minute
 	// A server Servera knows and its provider does not may just have been ordered.
 	ordered = time.Minute
 	every   = 30 // seconds between two rounds
@@ -50,6 +53,8 @@ type App struct {
 	builds   []build
 	offers   []cloud.Offer        // the cheapest first
 	offersAt map[string]time.Time // by provider
+	known    map[string]known     // by key, of the servers in the list
+	said     error                // why a provider refused the last order, if it did
 	blind    error                // why some servers at a provider may not be in the list
 	problem  string               // why the last round did not do all there was to do
 	sent     [32]byte             // the page Servera has
@@ -62,13 +67,22 @@ type server struct {
 	CreatedAt              time.Time
 	JoinCommand            string
 	at                     *cloud.Server // nil when no provider has one
+	why                    error         // why it is still there
 }
+
+// known is what is remembered of a server from one round to the next. After a restart it is learned again.
+type known struct {
+	provider, location string    // where it was seen or ordered, or ""
+	useless            time.Time // since when it takes no builds, or zero
+}
+
+func (s server) takesBuilds() bool { return s.State == "starting" || s.State == "ready" }
 
 func (s server) idle() bool { return s.Building == 0 }
 
 // room is how many more builds it takes.
 func (s server) room() int {
-	if s.State != "starting" && s.State != "ready" {
+	if !s.takesBuilds() {
 		return 0
 	}
 	return s.Places - s.Building
@@ -179,9 +193,12 @@ func (a *App) look(ctx context.Context) (left []cloud.Server, err error) {
 	}
 	a.servers, a.builds, a.blind = servers, builds, nil
 	var there []cloud.Server
+	refuse := map[string]cloud.LeftOut{} // by provider
 	for _, c := range a.clouds {
 		some, err := c.Servers(ctx, a.owner)
-		if err != nil {
+		if out := cloud.LeftOut(nil); errors.As(err, &out) {
+			refuse[c.ID()] = out
+		} else if err != nil {
 			a.blind = errors.Join(a.blind, err)
 		}
 		for i := range some {
@@ -197,7 +214,40 @@ func (a *App) look(ctx context.Context) (left []cloud.Server, err error) {
 		}
 		a.servers[i].at = &h
 	}
+	a.remember(refuse)
 	return left, nil
+}
+
+// remember notes where the servers are and which of them take no builds. One that no provider lists may be where
+// one refuses: then nobody knows whether it is gone.
+func (a *App) remember(refuse map[string]cloud.LeftOut) {
+	now, was := a.now(), a.known
+	a.known = map[string]known{}
+	for _, s := range a.servers {
+		k := was[s.Key]
+		if s.takesBuilds() {
+			k.useless = time.Time{}
+		} else if k.useless.IsZero() {
+			k.useless = now
+		}
+		if s.at != nil {
+			k.provider, k.location = s.at.Provider, s.at.Location
+		} else if s.State != "starting" || now.Sub(s.CreatedAt) > ordered { // else it may not be listed yet
+			for provider, out := range refuse {
+				if k.provider == "" {
+					a.blind = errors.Join(a.blind, fmt.Errorf("%s may be where %s refuses, in %w", s.Name, a.at(provider).Name(), out))
+				} else if why := out[k.location]; k.provider == provider && why != nil {
+					a.blind = errors.Join(a.blind, fmt.Errorf("%s is in %s: %w", s.Name, k.location, why))
+				}
+			}
+		}
+		a.known[s.Key] = k
+	}
+}
+
+// lost says whether a server has taken no builds for so long that none should wait for it.
+func (a *App) lost(s server) bool {
+	return !s.takesBuilds() && a.now().Sub(a.known[s.Key].useless) >= patience
 }
 
 func (a *App) tend(ctx context.Context) error {
@@ -220,10 +270,12 @@ func (a *App) tend(ctx context.Context) error {
 		goes := false
 		switch {
 		case s.at == nil && a.blind != nil: // it may be there
+			s.why = a.blind
 		case s.State == "retired":
 			goes = true
 		case s.at == nil && (s.State == "ready" || !s.idle()):
 			strange = append(strange, s.Name)
+			s.why = fmt.Errorf(elsewhere, s.Name)
 		case s.at == nil:
 			goes = age > ordered
 		case s.State == "starting":
@@ -231,7 +283,11 @@ func (a *App) tend(ctx context.Context) error {
 				problems = append(problems, fmt.Errorf("%s did not connect to Servera", s.Name))
 			}
 		default:
-			goes = s.idle() && len(a.builds) == 0 && time.Hour-now.Sub(s.at.Created)%time.Hour <= beforeTheHour
+			goes = s.idle() && (a.lost(s) || len(a.builds) == 0 && time.Hour-now.Sub(s.at.Created)%time.Hour <= beforeTheHour)
+			if a.lost(s) && !goes {
+				s.why = fmt.Errorf("%s lost its connection to Servera", s.Name)
+				problems = append(problems, s.why)
+			}
 		}
 		if goes {
 			err := a.letGo(ctx, s)
@@ -240,7 +296,7 @@ func (a *App) tend(ctx context.Context) error {
 			}
 			if !errors.Is(err, errBuilds) {
 				problems = append(problems, err)
-				s.State = "retired"
+				s.State, s.why = "retired", err
 			}
 		}
 		stay = append(stay, s)
@@ -298,7 +354,7 @@ func (a *App) order(ctx context.Context) error {
 	var problems []error
 	no := map[string]error{} // why nothing more is ordered, by processor
 	for _, b := range a.builds {
-		place := slices.IndexFunc(a.servers, func(s server) bool { return fits(s.Arch, b.Arch) })
+		place := slices.IndexFunc(a.servers, func(s server) bool { return fits(s.Arch, b.Arch) && !a.lost(s) })
 		for i, s := range a.servers {
 			if fits(s.Arch, b.Arch) && free[i] > 0 {
 				place = i
@@ -317,14 +373,28 @@ func (a *App) order(ctx context.Context) error {
 			}
 			no[b.Arch] = err
 			if c := servera.Code(err); err != errNoChoice && (place < 0 || c != "full" && c != "limit") { // else it waits for its turn
-				problems = append(problems, err)
+				problems = append(problems, a.reason(err))
 			}
 		}
 		if place < 0 && !passes(no[b.Arch]) { // else one of those that build now has room for it later
-			problems = append(problems, a.refuse(ctx, []build{b}, no[b.Arch]))
+			problems = append(problems, a.refuse(ctx, []build{b}, a.reason(no[b.Arch])))
 		}
 	}
 	return errors.Join(problems...)
+}
+
+// reason is what is behind a limit of Servera's that stops an order, if that is known: a server that keeps its
+// place although it takes no builds, or a provider that refused, which uses up one of the new servers an hour.
+func (a *App) reason(err error) error {
+	switch servera.Code(err) {
+	case "full":
+		if i := slices.IndexFunc(a.servers, func(s server) bool { return a.lost(s) && s.why != nil }); i >= 0 {
+			return a.servers[i].why
+		}
+	case "limit":
+		return cmp.Or(a.said, err)
+	}
+	return err
 }
 
 // passes says whether an error may be over at the next round: no provider said that it is not.
@@ -368,12 +438,14 @@ func (a *App) orderOne(ctx context.Context, arch string) (server, error) {
 		if err == nil || !cloud.Answered(err) {
 			slog.Info("ordered a build server", "name", s.Name, "type", o.Type, "location", o.Location, "error", err)
 			s.at = &cloud.Server{Provider: o.Provider, Key: key, Created: a.now(), Type: o.Type, Location: o.Location}
+			a.known[key], a.said = known{provider: o.Provider, location: o.Location}, nil
 			return s, nil
 		}
 		if !cloud.Is(err, cloud.SoldOut) {
 			break
 		}
 	}
+	a.said = err
 	return server{}, errors.Join(err, a.api.Call(ctx, "DELETE", "/build-servers/"+key, nil, nil))
 }
 
@@ -402,9 +474,27 @@ func (a *App) readOffers(ctx context.Context, age time.Duration, only string) er
 
 // script is what a new server runs when it starts. Its provider gives this script, with the token in the command,
 // to anything on the server that asks its metadata address, and a build runs other people's code: that address leads
-// nowhere before anything else happens.
+// nowhere before anything else happens, and again after a restart, before Docker runs. cloud-init asks it first.
 func script(join string) string {
-	return "#!/bin/bash\nset -e\nexport HOME=/root\nip route add blackhole 169.254.169.254/32\n" + join + " --yes\n"
+	return `#!/bin/bash
+set -e
+export HOME=/root
+cat > /etc/systemd/system/close-metadata.service <<'END'
+[Unit]
+Description=Keep builds away from the metadata address
+After=network-online.target cloud-init.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ip route replace blackhole 169.254.169.254/32
+
+[Install]
+RequiredBy=docker.service
+END
+systemctl enable --now close-metadata.service
+` + join + " --yes\n"
 }
 
 // words says an error to a person, in one line.

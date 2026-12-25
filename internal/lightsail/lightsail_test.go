@@ -3,6 +3,7 @@ package lightsail
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -110,8 +111,8 @@ func TestLightsail(t *testing.T) {
 	}
 
 	no["us-east-1"] = "AccessDeniedException"
-	if mine, err := c.Servers(ctx, "me"); err != nil || len(mine) != 1 {
-		t.Errorf("a region it may not use is left out: %v %v", mine, err)
+	if mine, err := c.Servers(ctx, "me"); !errors.As(err, new(cloud.LeftOut)) || err.Error() != "us-east-1: Lightsail: no" || len(mine) != 1 {
+		t.Errorf("a region it may not use is left out, and said: %v %v", mine, err)
 	}
 	no["us-east-1"] = "ServiceException"
 	if mine, err := c.Servers(ctx, "me"); err == nil || cloud.Answered(err) || len(mine) != 1 {
