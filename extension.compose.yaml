@@ -1,0 +1,28 @@
+x-servera:
+  name: Temporary Build Servers
+  extension:
+    contract: 1
+    level: 1
+    version: 0.1.0
+    about: Orders a server when a build waits, and deletes it before it costs another hour. At Hetzner or Amazon Lightsail.
+    permissions: [build-servers]
+    labels:
+      HETZNER_TOKEN: API token
+      AWS_ACCESS_KEY_ID: Access key ID
+      AWS_SECRET_ACCESS_KEY: Secret access key
+    groups:
+      Hetzner: [HETZNER_TOKEN]
+      Amazon Lightsail: [AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY]
+
+services:
+  temporary-build-servers:
+    image: ghcr.io/servera-build/extension-temporary-build-servers:0.1.0
+    environment:
+      HETZNER_TOKEN: ${HETZNER_TOKEN:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    volumes:
+      - data:/data
+
+volumes:
+  data: {}
