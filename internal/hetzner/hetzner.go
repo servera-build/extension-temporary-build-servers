@@ -6,7 +6,9 @@ import (
 	"cmp"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,6 +36,10 @@ func New(token string) *Client {
 
 func (*Client) ID() string   { return "hetzner" }
 func (*Client) Name() string { return "Hetzner" }
+func (c *Client) Account() string {
+	is := sha256.Sum256([]byte(c.Token))
+	return hex.EncodeToString(is[:8])
+}
 
 // refusal says a no of Hetzner to a person. Of an error on their side nobody knows what was done.
 func refusal(code int, kind, message string) error {
@@ -50,7 +56,7 @@ func refusal(code int, kind, message string) error {
 		e.Says = "the Hetzner project has reached its limit of servers"
 	case "resource_unavailable", "placement_error":
 		e.Kind = cloud.SoldOut
-	case "rate_limit_exceeded":
+	case "rate_limit_exceeded", "conflict", "maintenance":
 		e.Kind = cloud.Busy
 	}
 	return e

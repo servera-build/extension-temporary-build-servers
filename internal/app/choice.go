@@ -39,9 +39,9 @@ func readChoice(file string) *choice {
 	return c
 }
 
-// save writes it beside the old one first, so that a power cut leaves one of the two.
-func (c *choice) save(file string) error {
-	raw, err := json.Marshal(c)
+// save writes a file beside the old one first, so that a power cut leaves one of the two.
+func save(file string, v any) error {
+	raw, err := json.Marshal(v)
 	if err == nil {
 		err = os.WriteFile(file+".new", raw, 0o600)
 	}
@@ -154,7 +154,7 @@ func (a *App) choose(ctx context.Context, in map[string]any) servera.Result {
 		}
 		return no("type", "Free only in "+strings.Join(where, ", "))
 	}
-	if err := c.save(a.file); err != nil {
+	if err := save(a.file, c); err != nil {
 		slog.Error("cannot keep which server was chosen", "error", err)
 		return servera.Failed("It could not be saved")
 	}

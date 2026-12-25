@@ -13,6 +13,8 @@ import (
 type Provider interface {
 	ID() string   // stays the same for ever: it is kept with what was chosen
 	Name() string // for a person
+	// Account is something about the key that is no secret and changes with it: what one key sees, another may not.
+	Account() string
 	// Offers are what can be ordered now. What it returns with an error is true, but not all there is.
 	Offers(ctx context.Context) ([]Offer, error)
 	// Servers are those that were ordered for owner, and never any other: what Servera does not know is deleted.
@@ -47,6 +49,7 @@ type Server struct {
 	Created  time.Time
 	Type     string
 	Location string
+	Why      error // what does not work with it, if anything
 }
 
 // New is a server to order: an Ubuntu that runs Script as root when it starts.

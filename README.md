@@ -51,7 +51,7 @@ policy, and then an access key under **Security credentials**:
     },
     {
       "Effect": "Allow",
-      "Action": "lightsail:DeleteInstance",
+      "Action": ["lightsail:DeleteInstance", "lightsail:OpenInstancePublicPorts"],
       "Resource": "*",
       "Condition": { "Null": { "aws:ResourceTag/servera-build-server": "false" } }
     }
@@ -59,7 +59,8 @@ policy, and then an access key under **Security credentials**:
 }
 ```
 
-So it can delete the servers it ordered, and no other one of your account.
+So it can delete the servers it ordered and open a port on them, and on no other one of your account. The port is UDP 51820,
+where Servera's servers reach each other.
 
 ## What it does
 
@@ -74,7 +75,8 @@ So it can delete the servers it ordered, and no other one of your account.
   its limit, no server is chosen, or the chosen one is sold out.
 - **Nothing is left behind.** Every half minute it compares Servera's list with the provider's, and deletes what Servera does
   not know. It looks only at servers with its own two labels (tags at AWS), of this installation. When you remove it, it
-  deletes them all, and its SSH key at Hetzner. While a provider does not answer, none of its servers is forgotten. The same
+  deletes them all, and its SSH key at Hetzner. When no build server is there, Servera removes it without asking it, and the key stays:
+  it opens nothing, and you may delete it in the console. While a provider does not answer, none of its servers is forgotten. The same
   goes for one in a region of Lightsail that refuses.
 
 ## What to know
@@ -89,7 +91,7 @@ So it can delete the servers it ordered, and no other one of your account.
 - **While the extension does not run, nothing is deleted.** Look into the console of the provider after **Remove Anyway**, or when
   Servera was off for long.
 - **Change a key to one of another project or account, or take it out, only when no server is there:** it cannot reach the
-  ones in the old one any more, and says so.
+  ones in the old one any more, says so, and keeps them in its list until the old key is back.
 - At Hetzner a server is ordered with an SSH key that nobody has, so that there is no password to guess. At Lightsail it has the
   key pair of your account. It closes the metadata address
   before anything else, and again at each start, since a build could read from there how the server joined.

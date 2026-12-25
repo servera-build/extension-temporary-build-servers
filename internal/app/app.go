@@ -1,7 +1,8 @@
 // Package app orders a server at a provider when a build waits, and deletes it before it costs another hour.
 //
-// It keeps only which server was chosen: Servera has the list of its build servers, the provider that of what was
-// ordered, and each round (tend) compares the two and does what is left to do. So it can stop anywhere and begin again.
+// It keeps only which server was chosen, and where each was ordered: Servera has the list of its build servers, the
+// provider that of what was ordered, and each round (tend) compares the two and does what is left to do. So it can
+// stop anywhere and begin again.
 package app
 
 import (
@@ -33,8 +34,8 @@ const (
 	// less than the five minutes in which Servera wants a server for a build.
 	patience = 3 * time.Minute
 	// A server Servera knows and its provider does not may just have been ordered.
-	ordered = time.Minute
-	every   = 30 // seconds between two rounds
+	listed = time.Minute
+	every  = 30 // seconds between two rounds
 )
 
 type App struct {
@@ -53,8 +54,10 @@ type App struct {
 	builds   []build
 	offers   []cloud.Offer        // the cheapest first
 	offersAt map[string]time.Time // by provider
+	places   places               // where the servers were ordered
 	known    map[string]known     // by key, of the servers in the list
 	said     error                // why a provider refused the last order, if it did
+	unread   map[string]error     // by provider: why its list is not all there is
 	blind    error                // why some servers at a provider may not be in the list
 	problem  string               // why the last round did not do all there was to do
 	sent     [32]byte             // the page Servera has
@@ -67,22 +70,15 @@ type server struct {
 	CreatedAt              time.Time
 	JoinCommand            string
 	at                     *cloud.Server // nil when no provider has one
+	takes                  bool          // builds
 	why                    error         // why it is still there
 }
-
-// known is what is remembered of a server from one round to the next. After a restart it is learned again.
-type known struct {
-	provider, location string    // where it was seen or ordered, or ""
-	useless            time.Time // since when it takes no builds, or zero
-}
-
-func (s server) takesBuilds() bool { return s.State == "starting" || s.State == "ready" }
 
 func (s server) idle() bool { return s.Building == 0 }
 
 // room is how many more builds it takes.
 func (s server) room() int {
-	if !s.takesBuilds() {
+	if !s.takes {
 		return 0
 	}
 	return s.Places - s.Building
@@ -98,6 +94,7 @@ func fits(a, b string) bool { return a == "" || b == "" || a == b }
 
 func New(api *servera.Client, clouds []cloud.Provider, file string, now func() time.Time) *App {
 	a := &App{api: api, clouds: clouds, file: file, now: now, woken: make(chan struct{}, 1), offersAt: map[string]time.Time{}}
+	a.places = readPlaces(placesFile(file))
 	if a.choice = readChoice(file); a.choice != nil && a.at(a.choice.Provider) == nil {
 		a.choice = nil // its token was taken away
 	}
@@ -191,14 +188,17 @@ func (a *App) look(ctx context.Context) (left []cloud.Server, err error) {
 	if err := a.api.Call(ctx, "GET", "/builds", nil, &builds); err != nil {
 		return nil, err
 	}
-	a.servers, a.builds, a.blind = servers, builds, nil
+	a.servers, a.builds, a.blind, a.unread = servers, builds, nil, map[string]error{}
+	for i, s := range a.servers {
+		a.servers[i].takes = s.State == "ready" || s.State == "starting" && a.now().Sub(s.CreatedAt) <= joinsWithin
+	}
 	var there []cloud.Server
-	refuse := map[string]cloud.LeftOut{} // by provider
 	for _, c := range a.clouds {
 		some, err := c.Servers(ctx, a.owner)
-		if out := cloud.LeftOut(nil); errors.As(err, &out) {
-			refuse[c.ID()] = out
-		} else if err != nil {
+		if err != nil {
+			a.unread[c.ID()] = err
+		}
+		if err != nil && !errors.As(err, new(cloud.LeftOut)) {
 			a.blind = errors.Join(a.blind, err)
 		}
 		for i := range some {
@@ -214,40 +214,8 @@ func (a *App) look(ctx context.Context) (left []cloud.Server, err error) {
 		}
 		a.servers[i].at = &h
 	}
-	a.remember(refuse)
+	a.remember()
 	return left, nil
-}
-
-// remember notes where the servers are and which of them take no builds. One that no provider lists may be where
-// one refuses: then nobody knows whether it is gone.
-func (a *App) remember(refuse map[string]cloud.LeftOut) {
-	now, was := a.now(), a.known
-	a.known = map[string]known{}
-	for _, s := range a.servers {
-		k := was[s.Key]
-		if s.takesBuilds() {
-			k.useless = time.Time{}
-		} else if k.useless.IsZero() {
-			k.useless = now
-		}
-		if s.at != nil {
-			k.provider, k.location = s.at.Provider, s.at.Location
-		} else if s.State != "starting" || now.Sub(s.CreatedAt) > ordered { // else it may not be listed yet
-			for provider, out := range refuse {
-				if k.provider == "" {
-					a.blind = errors.Join(a.blind, fmt.Errorf("%s may be where %s refuses, in %w", s.Name, a.at(provider).Name(), out))
-				} else if why := out[k.location]; k.provider == provider && why != nil {
-					a.blind = errors.Join(a.blind, fmt.Errorf("%s is in %s: %w", s.Name, k.location, why))
-				}
-			}
-		}
-		a.known[s.Key] = k
-	}
-}
-
-// lost says whether a server has taken no builds for so long that none should wait for it.
-func (a *App) lost(s server) bool {
-	return !s.takesBuilds() && a.now().Sub(a.known[s.Key].useless) >= patience
 }
 
 func (a *App) tend(ctx context.Context) error {
@@ -264,30 +232,30 @@ func (a *App) tend(ctx context.Context) error {
 	}
 	now := a.now()
 	var stay []server
-	var strange []string
 	for _, s := range a.servers {
 		age := now.Sub(s.CreatedAt)
 		goes := false
 		switch {
-		case s.at == nil && a.blind != nil: // it may be there
-			s.why = a.blind
+		case s.at == nil:
+			s.why = a.missing(s)
+			if goes = s.why == nil; !goes && (s.State != "starting" || age > listed) {
+				problems = append(problems, s.why)
+			}
 		case s.State == "retired":
 			goes = true
-		case s.at == nil && (s.State == "ready" || !s.idle()):
-			strange = append(strange, s.Name)
-			s.why = fmt.Errorf(elsewhere, s.Name)
-		case s.at == nil:
-			goes = age > ordered
 		case s.State == "starting":
 			if goes = age > joinsWithin; goes {
 				problems = append(problems, fmt.Errorf("%s did not connect to Servera", s.Name))
 			}
 		default:
-			goes = s.idle() && (a.lost(s) || len(a.builds) == 0 && time.Hour-now.Sub(s.at.Created)%time.Hour <= beforeTheHour)
-			if a.lost(s) && !goes {
+			goes = s.idle() && (a.stale(s) || !a.wanted(s) && time.Hour-now.Sub(s.at.Created)%time.Hour <= beforeTheHour)
+			if a.stale(s) && !goes {
 				s.why = fmt.Errorf("%s lost its connection to Servera", s.Name)
 				problems = append(problems, s.why)
 			}
+		}
+		if s.at != nil && s.at.Why != nil {
+			problems = append(problems, fmt.Errorf("%s: %w", s.Name, s.at.Why))
 		}
 		if goes {
 			err := a.letGo(ctx, s)
@@ -296,16 +264,21 @@ func (a *App) tend(ctx context.Context) error {
 			}
 			if !errors.Is(err, errBuilds) {
 				problems = append(problems, err)
-				s.State, s.why = "retired", err
+				s.State, s.takes, s.why = "retired", false, err
+				k := a.known[s.Key]
+				k.failed++
+				a.known[s.Key] = k
 			}
 		}
 		stay = append(stay, s)
 	}
 	a.servers = stay
-	if len(strange) > 0 {
-		problems = append(problems, fmt.Errorf(elsewhere, strings.Join(strange, ", ")))
-	}
 	return errors.Join(append(problems, a.order(ctx))...)
+}
+
+// wanted says whether a build waits that a server could take.
+func (a *App) wanted(s server) bool {
+	return slices.ContainsFunc(a.builds, func(b build) bool { return fits(s.Arch, b.Arch) })
 }
 
 var (
@@ -318,8 +291,10 @@ const elsewhere = "%s: not found with the token in its settings"
 // letGo deletes a build server. Servera is told first, so that no build begins on it, and forgets it last: until
 // then the next round finds it again.
 func (a *App) letGo(ctx context.Context, s server) error {
-	if s.at == nil && a.blind != nil {
-		return a.blind // it may be there, and would cost money for ever
+	if s.at == nil {
+		if why := a.missing(s); why != nil {
+			return why // it would cost money for ever
+		}
 	}
 	path := "/build-servers/" + s.Key
 	switch err := a.api.Call(ctx, "POST", path+"/retire", nil, nil); servera.Code(err) {
@@ -372,7 +347,7 @@ func (a *App) order(ctx context.Context) error {
 				continue
 			}
 			no[b.Arch] = err
-			if c := servera.Code(err); err != errNoChoice && (place < 0 || c != "full" && c != "limit") { // else it waits for its turn
+			if c := servera.Code(err); err != errNoChoice && (c != "full" && c != "limit" || place < 0 && !passes(err)) { // else it waits for its turn
 				problems = append(problems, a.reason(err))
 			}
 		}
@@ -397,8 +372,12 @@ func (a *App) reason(err error) error {
 	return err
 }
 
-// passes says whether an error may be over at the next round: no provider said that it is not.
+// passes says whether an error may be over while a build waits: no provider said that it is not.
 func passes(err error) bool {
+	if servera.Code(err) == "limit" {
+		after := servera.After(err)
+		return after > 0 && after <= patience
+	}
 	return cloud.Is(err, cloud.Busy) || !cloud.Answered(err) && servera.Code(err) == ""
 }
 
@@ -434,11 +413,17 @@ func (a *App) orderOne(ctx context.Context, arch string) (server, error) {
 		if i == 5 {
 			break
 		}
+		a.places[key] = place{o.Provider, o.Location, a.at(o.Provider).Account()}
+		if err = save(placesFile(a.file), a.places); err != nil {
+			slog.Error("cannot keep where a server is ordered", "error", err)
+			err = &cloud.Error{Says: "nothing is ordered, as it could not be written down"}
+			break
+		}
 		err = a.at(o.Provider).Order(ctx, o, cloud.New{Owner: a.owner, Key: key, Name: s.Name, Script: script(s.JoinCommand)})
 		if err == nil || !cloud.Answered(err) {
 			slog.Info("ordered a build server", "name", s.Name, "type", o.Type, "location", o.Location, "error", err)
 			s.at = &cloud.Server{Provider: o.Provider, Key: key, Created: a.now(), Type: o.Type, Location: o.Location}
-			a.known[key], a.said = known{provider: o.Provider, location: o.Location}, nil
+			s.takes, a.said = true, nil
 			return s, nil
 		}
 		if !cloud.Is(err, cloud.SoldOut) {
@@ -446,6 +431,7 @@ func (a *App) orderOne(ctx context.Context, arch string) (server, error) {
 		}
 	}
 	a.said = err
+	delete(a.places, key) // the next round writes it down
 	return server{}, errors.Join(err, a.api.Call(ctx, "DELETE", "/build-servers/"+key, nil, nil))
 }
 
@@ -528,10 +514,6 @@ func (a *App) leave(ctx context.Context) error {
 		problems = append(problems, a.at(h.Provider).Delete(ctx, h.ID))
 	}
 	for _, s := range a.servers {
-		if s.at == nil && s.State == "ready" {
-			problems = append(problems, fmt.Errorf(elsewhere, s.Name))
-			continue
-		}
 		if err := a.letGo(ctx, s); err != nil {
 			problems = append(problems, fmt.Errorf("%s: %w", s.Name, err))
 		}
@@ -572,7 +554,11 @@ func (a *App) pressed(ctx context.Context, p servera.Press) servera.Result {
 		return servera.Failed(page.Plain(capital(words(err)), 160))
 	}
 	i := slices.IndexFunc(a.servers, func(s server) bool { return s.Key == p.Row })
+	said := "It was gone already"
 	if i >= 0 {
+		if a.servers[i].at != nil {
+			said = "It is deleted"
+		}
 		switch err := a.letGo(ctx, a.servers[i]); {
 		case errors.Is(err, errBuilds):
 			return servera.Failed("It is building: try again when it is done")
@@ -581,7 +567,7 @@ func (a *App) pressed(ctx context.Context, p servera.Press) servera.Result {
 		}
 		a.servers = slices.Delete(a.servers, i, i+1)
 	}
-	return servera.Result{Result: "done", Say: "It is deleted", Pages: map[string]*page.Page{"home": a.home()}}
+	return servera.Result{Result: "done", Say: said, Pages: map[string]*page.Page{"home": a.home()}}
 }
 
 func (a *App) publish(ctx context.Context) error {

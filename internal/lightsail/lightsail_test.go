@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -31,6 +32,8 @@ func TestLightsail(t *testing.T) {
 	var mu sync.Mutex
 	made := map[string][]obj{} // by region
 	no := map[string]string{}  // by region
+	soldOut := false
+	var opened []string
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -73,7 +76,18 @@ func TestLightsail(t *testing.T) {
 		case "CreateInstances":
 			in["name"], in["createdAt"] = in["instanceNames"].([]any)[0], 1.7e9
 			made[at] = append(made[at], in)
-			says(200, obj{"operations": []obj{}})
+			if soldOut {
+				made[at] = nil
+				says(200, obj{"operations": []obj{{"status": "Failed", "errorCode": "InsufficientInstanceCapacity"}}})
+				return
+			}
+			in["state"] = obj{"name": "pending"}
+			in["networking"] = obj{"ports": []obj{{"fromPort": 22, "toPort": 22, "protocol": "tcp"}}}
+			says(200, obj{"operations": []obj{{"status": "Started"}}})
+		case "OpenInstancePublicPorts":
+			opened = append(opened, fmt.Sprint(at, in))
+			made[at][0]["networking"] = obj{"ports": []any{in["portInfo"]}}
+			says(200, obj{})
 		case "DeleteInstance":
 			if len(made[at]) == 0 {
 				says(404, obj{"__type": "NotFoundException"})
@@ -108,6 +122,29 @@ func TestLightsail(t *testing.T) {
 	}
 	if theirs, _ := c.Servers(ctx, "other"); len(theirs) != 0 {
 		t.Errorf("%+v", theirs)
+	}
+
+	// A computer without a public address opens the connection to it, and Lightsail has a firewall of its own.
+	if len(opened) != 0 {
+		t.Errorf("one that does not run yet refuses: %v", opened)
+	}
+	made["ap-south-1"][0]["state"] = obj{"name": "running"}
+	for range 2 {
+		if mine, err := c.Servers(ctx, "me"); err != nil || mine[0].Why != nil {
+			t.Errorf("%v %+v", err, mine)
+		}
+	}
+	if len(opened) != 1 || opened[0] != "ap-south-1map[instanceName:build-k portInfo:map[fromPort:51820 protocol:udp toPort:51820]]" {
+		t.Errorf("once: %v", opened)
+	}
+	soldOut = true
+	if err := c.Order(ctx, offers[0], cloud.New{Owner: "me", Key: "k2", Name: "build-k2"}); !cloud.Is(err, cloud.SoldOut) {
+		t.Errorf("sold out: %v", err)
+	}
+	for _, err := range []error{refusal(500, "InsufficientInstanceCapacity", ""), refusal(400, "ServiceException", "(InsufficientInstanceCapacity) no")} {
+		if !cloud.Is(err, cloud.SoldOut) {
+			t.Errorf("sold out: %v", err)
+		}
 	}
 
 	no["us-east-1"] = "AccessDeniedException"

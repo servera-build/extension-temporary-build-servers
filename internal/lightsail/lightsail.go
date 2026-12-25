@@ -38,12 +38,19 @@ func New(keyID, secret string) *Client {
 func (*Client) ID() string   { return "lightsail" }
 func (*Client) Name() string { return "Lightsail" }
 
+func (c *Client) Account() string { return c.KeyID }
+
 var errGone = &cloud.Error{Says: "Lightsail has no such thing"}
 
 // refusal says a no of AWS to a person. Of an error on their side nobody knows what was done.
 func refusal(status int, kind, message string) error {
 	kind = kind[strings.LastIndex(kind, "#")+1:]
-	if message = cmp.Or(message, kind, http.StatusText(status)); status >= 500 {
+	message = cmp.Or(message, kind, http.StatusText(status))
+	// The status it comes with is not in AWS's guide.
+	if full := "InsufficientInstanceCapacity"; strings.Contains(kind, full) || strings.Contains(message, full) {
+		return &cloud.Error{Kind: cloud.SoldOut, Says: "Lightsail has none free there now"}
+	}
+	if status >= 500 {
 		return fmt.Errorf("Lightsail: %s", message)
 	}
 	e := &cloud.Error{Says: "Lightsail: " + message}
@@ -243,11 +250,28 @@ type tag struct {
 	Value string `json:"value"`
 }
 
+type port struct {
+	From     int    `json:"fromPort"`
+	To       int    `json:"toPort"`
+	Protocol string `json:"protocol"`
+}
+
+// mesh is where Servera's servers reach each other. Lightsail has a firewall of its own that keeps it closed, and a
+// server without a public address has to open the connection to the build server.
+var mesh = port{51820, 51820, "udp"}
+
+func (p port) isMesh() bool {
+	return p.From <= mesh.From && p.To >= mesh.To && (p.Protocol == mesh.Protocol || p.Protocol == "all")
+}
+
+// Servers also opens the port of the mesh on those that run: a server that was just ordered refuses that.
 func (c *Client) Servers(ctx context.Context, owner string) ([]cloud.Server, error) {
 	type instance struct {
 		Name, BundleID string
 		CreatedAt      float64 // seconds
 		Tags           []tag
+		State          struct{ Name string }
+		Networking     struct{ Ports []port }
 	}
 	there, refused, err := everywhere[instance](ctx, c, "GetInstances", "instances")
 	var out []cloud.Server
@@ -258,7 +282,11 @@ func (c *Client) Servers(ctx context.Context, owner string) ([]cloud.Server, err
 				of[t.Key] = t.Value
 			}
 			if of[tagOwner] == owner && of[tagKey] != "" {
-				out = append(out, cloud.Server{ID: at + "/" + i.Name, Key: of[tagKey], Created: time.UnixMilli(int64(i.CreatedAt * 1000)), Type: i.BundleID, Location: at})
+				s := cloud.Server{ID: at + "/" + i.Name, Key: of[tagKey], Created: time.UnixMilli(int64(i.CreatedAt * 1000)), Type: i.BundleID, Location: at}
+				if i.State.Name == "running" && !slices.ContainsFunc(i.Networking.Ports, port.isMesh) {
+					s.Why = c.do(ctx, at, "OpenInstancePublicPorts", map[string]any{"instanceName": i.Name, "portInfo": mesh}, nil)
+				}
+				out = append(out, s)
 			}
 		}
 	}
@@ -270,10 +298,19 @@ func (c *Client) Servers(ctx context.Context, owner string) ([]cloud.Server, err
 
 func (c *Client) Order(ctx context.Context, o cloud.Offer, n cloud.New) error {
 	zone, bundle, _ := strings.Cut(o.Ref, "/")
-	return c.do(ctx, o.Location, "CreateInstances", map[string]any{
+	var says struct {
+		Operations []struct{ Status, ErrorCode, ErrorDetails string }
+	}
+	err := c.do(ctx, o.Location, "CreateInstances", map[string]any{
 		"instanceNames": []string{n.Name}, "availabilityZone": zone, "bundleId": bundle, "blueprintId": "ubuntu_24_04",
 		"userData": n.Script, "tags": []tag{{tagOwner, n.Owner}, {tagKey, n.Key}},
-	}, nil)
+	}, &says)
+	for _, op := range says.Operations {
+		if op.Status == "Failed" {
+			return refusal(http.StatusBadRequest, op.ErrorCode, op.ErrorDetails)
+		}
+	}
+	return err
 }
 
 func (c *Client) Delete(ctx context.Context, id string) error {

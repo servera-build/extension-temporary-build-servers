@@ -36,10 +36,10 @@ type world struct {
 
 	mu      sync.Mutex
 	now     time.Time
-	most    int       // build servers at a time
-	limit   bool      // no new one in this hour
-	servers []*server // those Servera knows
-	builds  []build   // that wait
+	most    int           // build servers at a time
+	limit   time.Duration // no new one before
+	servers []*server     // those Servera knows
+	builds  []build       // that wait
 	refused map[string]string
 	pages   map[string]*extui.Page
 	leaving bool
@@ -104,8 +104,9 @@ func (w *world) servera(rw http.ResponseWriter, r *http.Request) {
 			no(rw, 409, "full")
 			return
 		}
-		if w.limit {
-			no(rw, 409, "limit")
+		if w.limit > 0 {
+			rw.Header().Set("Retry-After", fmt.Sprint(int(w.limit.Seconds())))
+			no(rw, 429, "limit")
 			return
 		}
 		var in struct{ Arch string }
@@ -539,8 +540,9 @@ type other struct {
 	deleted int
 }
 
-func (*other) ID() string   { return "other" }
-func (*other) Name() string { return "Other" }
+func (*other) ID() string      { return "other" }
+func (*other) Name() string    { return "Other" }
+func (*other) Account() string { return "" }
 func (o *other) Offers(context.Context) ([]cloud.Offer, error) {
 	return []cloud.Offer{{Type: "big", Location: "here", Place: "Here", Arch: "amd64", Cores: 8, Memory: 16, Hourly: 0.5, Currency: "USD"}}, o.err
 }
@@ -670,7 +672,13 @@ func TestLimit(t *testing.T) {
 	w.no["cx33"] = "resource_limit_exceeded"
 	w.waits("amd64-1")
 	w.round(0, 0)
-	w.limit = true
+	w.limit = 2 * time.Minute
+	w.waits("amd64-2")
+	w.round(0, 0)
+	if len(w.refused) != 1 || w.app.problem != "" {
+		t.Errorf("the build waits longer than that: %v, %q", w.refused, w.app.problem)
+	}
+	w.builds, w.limit = nil, 30*time.Minute
 	w.waits("amd64-2")
 	w.round(0, 0)
 	if said := w.refused[uid("amd64-2")]; said != "the Hetzner project has reached its limit of servers" {
@@ -729,19 +737,126 @@ func TestLocationRefuses(t *testing.T) {
 		}
 		w.app.leaving = false
 
-		// Somebody deleted it at the provider. Another location that refuses has nothing to do with it, unless
-		// a restart made the extension forget where it was.
+		// Somebody deleted it at the provider. Another location that refuses has nothing to do with it, and a
+		// restart forgets nothing.
 		r.there, r.at = nil, "elsewhere"
-		was := w.app.known
-		w.app.known = nil
+		w.app = New(w.app.api, w.app.clouds, w.app.file, w.app.now)
 		round(0)
-		if len(w.servers) != 1 || !strings.Contains(w.app.problem, "may be where Other refuses, in elsewhere: no") {
-			t.Errorf("%s, after a restart: %d left, %q", state, len(w.servers), w.app.problem)
-		}
-		w.app.known = was
-		round(0)
+		round(patience)
 		if gone := len(w.servers) == 0; gone != (state != "ready") {
 			t.Errorf("%s: %d left, %q", state, len(w.servers), w.app.problem)
 		}
 	}
+}
+
+// A server that was just ordered shows up at the provider a little later: until then nobody can delete it.
+func TestLeavesTooEarly(t *testing.T) {
+	w := newWorld(t)
+	w.waits("amd64-1")
+	w.round(0, 1)
+	late := w.machines
+	w.machines = nil
+	if err := w.app.leave(t.Context()); err == nil || len(w.servers) != 1 {
+		t.Errorf("it left: %v", err)
+	}
+	w.machines = late
+	if err := w.app.leave(t.Context()); err != nil || len(w.servers)+len(w.machines) != 0 {
+		t.Errorf("%v, %d left", err, len(w.machines))
+	}
+}
+
+// With the key of another project a server is out of reach, and not gone: also while it is away, still starting,
+// or could not be deleted before, and after a restart.
+func TestOtherKey(t *testing.T) {
+	for _, state := range []string{"starting", "ready", "away", "retired"} {
+		w := newWorld(t)
+		w.waits("amd64-1")
+		w.round(0, 1)
+		w.builds = nil
+		w.servers[0].State = state
+		there := w.machines
+		w.machines = nil
+		mine := w.app.at("hetzner").(*hetzner.Client)
+		theirs := hetzner.New("another")
+		theirs.URL = mine.URL
+		w.app = New(w.app.api, []cloud.Provider{theirs}, w.app.file, w.app.now)
+		for range 60 {
+			w.now = w.now.Add(time.Minute)
+			w.app.round(t.Context())
+		}
+		if len(w.servers) != 1 || !strings.HasSuffix(w.app.problem, "not found with the token in its settings") {
+			t.Fatalf("%s: %d left, %q", state, len(w.servers), w.app.problem)
+		}
+		if r := w.press(servera.Press{Action: "delete", Row: w.servers[0].Key}); r.Result == "done" {
+			t.Errorf("%s: nobody was asked to delete it: %q", state, r.Say)
+		}
+		if w.app.leave(t.Context()) == nil {
+			t.Errorf("%s: it leaves", state)
+		}
+		w.machines = there
+		w.app = New(w.app.api, []cloud.Provider{mine}, w.app.file, w.app.now)
+		if err := w.app.leave(t.Context()); err != nil || len(w.servers)+len(w.machines) != 0 {
+			t.Errorf("%s, with the old key: %v", state, err)
+		}
+	}
+}
+
+// Servera has the server, but the extension stopped before it ordered one: no provider can have it.
+func TestNeverOrdered(t *testing.T) {
+	w := newWorld(t)
+	w.more = []cloud.Provider{&refuses{at: "elsewhere"}}
+	w.again()
+	w.app.choice = &choice{"hetzner", "cx33", ""}
+	w.servers = []*server{{Key: "k", Name: "build-k", State: "starting", Arch: "amd64", Places: 2, CreatedAt: w.now}}
+	w.waits("amd64-1")
+	w.app.round(t.Context())
+	w.round(2*time.Minute, 1)
+	if w.servers[0].Key == "k" || w.app.problem != "" || len(w.refused) > 0 {
+		t.Errorf("the build gets a real one: %q, %v", w.app.problem, w.refused)
+	}
+}
+
+// What cannot be written down is not ordered: nobody would know about it after a restart.
+func TestCannotWrite(t *testing.T) {
+	w := newWorld(t)
+	w.app.file = filepath.Join(t.TempDir(), "missing", "choice.json")
+	w.waits("amd64-1")
+	w.round(0, 0)
+	if said := w.refused[uid("amd64-1")]; said != "nothing is ordered, as it could not be written down" {
+		t.Error(said)
+	}
+}
+
+// The first try to delete a server that lost its connection fails.
+func TestDeleteFailsOnce(t *testing.T) {
+	w := newWorld(t)
+	w.most = 1
+	w.waits("amd64-1")
+	w.round(0, 1)
+	w.join()
+	old := w.servers[0].Key
+	w.servers[0].State = "away"
+	w.waits("amd64-2")
+	w.round(0, 1)
+	w.no["delete"] = "server_error"
+	w.round(patience, 1)
+	if len(w.refused) > 0 {
+		t.Errorf("the next round may order one: %v", w.refused)
+	}
+	delete(w.no, "delete")
+	w.round(30*time.Second, 1)
+	if w.servers[0].Key == old || len(w.refused) > 0 {
+		t.Errorf("it did not: %v", w.refused)
+	}
+}
+
+// A build for another processor is no reason to pay for one more hour.
+func TestOtherProcessorWaits(t *testing.T) {
+	w := newWorld(t)
+	w.waits("amd64-1")
+	w.round(0, 1)
+	w.join()
+	w.most = 1
+	w.waits("arm64-1")
+	w.round(58*time.Minute, 0)
 }
